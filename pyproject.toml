@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "py-realm"
+version = "0.4.0"
+description = "REALM: Reciprocal Embedding and Affinity Learning on Manifolds for heterogeneous spatial and single-cell transcriptomics"
+readme = "README.md"
+authors = [{ name = "Meng Xu", email = "mengxu98@qq.com" }]
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.22",
+    "scipy>=1.9",
+    "scikit-learn>=1.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/mengxu98/py-realm"
+Repository = "https://github.com/mengxu98/py-realm"
+Issues = "https://github.com/mengxu98/py-realm/issues"
+
+[project.optional-dependencies]
+anndata = ["anndata>=0.9"]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+include = ["realm*"]
+
+[tool.setuptools.package-data]
+realm = ["csrc/*.cpp", "csrc/*.h", "librealm_core.*"]

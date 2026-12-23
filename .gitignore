@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+realm/librealm_core.so
+realm/librealm_core.dylib
+.pytest_cache/
+.DS_Store
+.claude
+.codex
+.codegraph
+.env
