@@ -975,7 +975,7 @@ def _fuse_views_per_cell(
     return np.ascontiguousarray(Z_out / rms, dtype=np.float64)
 
 
-def _fuse_views_fast(views: List[np.ndarray], weights: List[float], d: int = 20, alpha: float = 0.25) -> np.ndarray:
+def _fuse_views_fast(views: List[np.ndarray], weights: List[float], d: int = 20, alpha: float = 0.08) -> np.ndarray:
     parts = []
     for Zv, w in zip(views, weights):
         if w <= 1e-8:
