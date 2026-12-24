@@ -1,4 +1,7 @@
-# **py-realm**
+<p>
+  <img src="https://raw.githubusercontent.com/mengxu98/figures/main/realm/py-realm.svg#gh-light-mode-only" width="320" alt="py-realm logo"/>
+  <img src="https://raw.githubusercontent.com/mengxu98/figures/main/realm/py-realm-dark.svg#gh-dark-mode-only" width="320" alt="py-realm logo"/>
+</p>
 
 ## **Overview**
 
