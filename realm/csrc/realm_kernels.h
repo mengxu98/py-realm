@@ -1,5 +1,5 @@
-// ===== REALM v3.2 Ultra-Fast C++17 Kernels =====
-// 1. realm_block_pcg_csr_f32: Mixed-precision AVX2 PCG (int32 indices + float32 SpMV, float64 dot products)
+// ===== REALM C++17 Kernels =====
+// 1. realm_block_pcg_csr_f32: Mixed-precision PCG (int32 indices + float32 SpMV, float64 dot products)
 // 2. realm_fast_louvain_csr: Zero-copy level-0 multi-level deterministic weighted Louvain
 // 3. realm_macro_stats_csr_v3: Row-parallel OpenMP macro mean + covariance
 // 4. realm_nndescent_knn_v3: RP-tree seeded NN-Descent with hoisted stamp
@@ -940,7 +940,7 @@ void realm_row_norm_spmv_f64(
     }
 }
 
-// ===== REALM v4.0 Ultra-Fast Kernels =====
+// ===== Adaptive Subspace, Spatial Gate and Workspace PCG Kernels =====
 // 6. realm_macro_eb_eval_d2: OpenMP variational Empirical-Bayes ridge-subspace residuals
 // 7. realm_macro_eb_target_and_energy: OpenMP EB ridge-subspace target R and residual sum
 // 8. realm_fuse_union_per_cell: OpenMP symmetric per-cell spatial trust fusion A(w)

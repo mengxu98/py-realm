@@ -248,7 +248,7 @@ def test_realm_auto_omega_noise2self():
     assert abs(r_sp.lam_eff - r_auto.lam_eff) < 1e-2
 
 
-def test_realm_v4_components_and_ablation_flags():
+def test_realm_adaptive_components_and_ablation_flags():
     X, coords = _synthetic_spatial(n=240, g=80, seed=7)
     r_full = realm(X, coords=coords, d=10, seed=11, cores=2)
     assert r_full.energy_monotone and r_full.cg_converged

@@ -10,6 +10,13 @@ readme = "README.md"
 authors = [{ name = "Meng Xu", email = "mengxu98@qq.com" }]
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = [
     "numpy>=1.22",
     "scipy>=1.9",

@@ -1,0 +1,48 @@
+name: Python Check
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11"]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install OpenMP on macOS
+        if: runner.os == 'macOS'
+        run: brew install libomp
+
+      - name: Install package and build tools
+        run: |
+          python -m pip install --upgrade pip build pytest
+          python -m pip install --no-build-isolation ".[dev]"
+
+      - name: Run pytest
+        run: pytest -v
+
+      - name: Build wheel and verify platform tag
+        run: |
+          python -m build --wheel
+          python - <<'PY'
+          import pathlib, sys
+          wheels = list(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, wheels
+          name = wheels[0].name
+          print("Built wheel:", name)
+          assert "py3-none-any" not in name, f"Native extension wheel must not be pure-python: {name}"
+          PY

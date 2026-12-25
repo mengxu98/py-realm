@@ -132,7 +132,7 @@ def _compile_core(src_path: Path, lib_path: Path) -> None:
         os.replace(tmp_path, lib_path)
     else:
         compiler = shutil.which("g++") or shutil.which("c++") or "g++"
-        cmd = [compiler, "-O3", "-std=c++17", "-march=native", "-fopenmp", "-shared", "-fPIC", str(src_path), "-o", str(tmp_path)]
+        cmd = [compiler, "-O3", "-std=c++17", "-fopenmp", "-shared", "-fPIC", str(src_path), "-o", str(tmp_path)]
         subprocess.run(cmd, check=True)
         os.replace(tmp_path, lib_path)
 
