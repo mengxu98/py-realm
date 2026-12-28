@@ -8,10 +8,12 @@ def _deterministic_fixture(n: int = 120, g: int = 40):
     i = np.arange(1, n + 1, dtype=np.float64)[:, None]
     j = np.arange(1, g + 1, dtype=np.float64)[None, :]
     grp = ((np.arange(n) * 3) // n).astype(np.int64)
-    coords = np.column_stack([
-        (grp * 4.0) + np.cos(0.7 * i[:, 0]) * 0.6 + 0.15 * np.sin(1.9 * i[:, 0]),
-        np.sin(0.5 * i[:, 0]) * 0.6 + 0.15 * np.cos(2.3 * i[:, 0]),
-    ])
+    coords = np.column_stack(
+        [
+            (grp * 4.0) + np.cos(0.7 * i[:, 0]) * 0.6 + 0.15 * np.sin(1.9 * i[:, 0]),
+            np.sin(0.5 * i[:, 0]) * 0.6 + 0.15 * np.cos(2.3 * i[:, 0]),
+        ]
+    )
     X = (
         1.5 * np.cos(0.35 * (grp[:, None] + 1.0) * j)
         + 0.45 * np.sin(0.17 * i + 0.29 * j)
