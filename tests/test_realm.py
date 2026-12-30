@@ -4,12 +4,9 @@ from scipy import sparse
 from realm import (
     REALMConfig,
     build_local_affinity_graph,
-    check_single_cluster,
-    diffuse_embedding,
     estimate_spatial_weight,
     realm,
 )
-from realm._core import _subspace_basis
 
 
 def _synthetic_spatial(n: int = 240, g: int = 80, seed: int = 7):
@@ -126,85 +123,29 @@ def test_realm_object_return_graphs():
         assert ad.obsp[k].shape == (120, 120)
 
 
-def test_subspace_basis_matches_qr_and_handles_ill_conditioned():
-    rng = np.random.default_rng(41)
-    Z1 = rng.normal(0.0, 1.0, size=(300, 12))
-    Z2 = Z1 + 0.15 * rng.normal(0.0, 1.0, size=(300, 12))
-    c1, r1 = _subspace_basis(Z1, 12)
-    c2, r2 = _subspace_basis(Z2, 12)
-    cross_fast = r2 @ (c2.T @ c1) @ r1.T
-    delta_fast = float(
-        np.sqrt(max(0.0, 1.0 - float(np.sum(cross_fast * cross_fast)) / 12.0))
-    )
-
-    q1, _ = np.linalg.qr(Z1 - Z1.mean(axis=0, keepdims=True), mode="reduced")
-    q2, _ = np.linalg.qr(Z2 - Z2.mean(axis=0, keepdims=True), mode="reduced")
-    cross_qr = q2.T @ q1
-    delta_qr = float(np.sqrt(max(0.0, 1.0 - float(np.sum(cross_qr * cross_qr)) / 12.0)))
-    assert abs(delta_fast - delta_qr) < 1e-12
-
-    Z_rank_def = Z1.copy()
-    Z_rank_def[:, -1] = Z_rank_def[:, 0]
-    c_rd, r_rd = _subspace_basis(Z_rank_def, 12)
-    assert np.allclose(r_rd, np.eye(12))
-    assert c_rd.shape == (300, 12)
-
-
-def test_diffuse_embedding_identity_and_smoothing():
-    X, coords = _synthetic_spatial(n=180, g=60, seed=13)
-    res = realm(X, coords=coords, d=10, seed=11, return_graphs=True)
-    Z0 = diffuse_embedding(res.embedding, res.affinity, omega=0.0, steps=2)
-    Z_zero_steps = diffuse_embedding(res.embedding, res.affinity, omega=0.6, steps=0)
-    assert np.array_equal(Z0, res.embedding)
-    assert np.array_equal(Z_zero_steps, res.embedding)
-    assert Z0 is not res.embedding
-
-    Z_sm = diffuse_embedding(res.embedding, res.affinity, omega=0.6, steps=2)
-    assert Z_sm.shape == res.embedding.shape
-    assert np.all(np.isfinite(Z_sm))
-    assert not np.allclose(Z_sm, res.embedding)
-    assert float(np.var(Z_sm)) < float(np.var(res.embedding))
-
-    with pytest.raises(ValueError):
-        diffuse_embedding(res.embedding, res.affinity, omega=1.5, steps=1)
-    with pytest.raises(ValueError):
-        diffuse_embedding(res.embedding, res.affinity, omega=0.6, steps=-1)
-
-
-def test_check_single_cluster_homogeneous_vs_structured():
-    rng = np.random.default_rng(73)
-    n, g = 240, 50
-    coords_null = rng.uniform(0.0, 10.0, size=(n, 2))
-    grad = np.outer(coords_null[:, 0], rng.normal(0.0, 0.8, size=g))
-    X_null = grad + rng.normal(0.0, 1.0, size=(n, g))
-    fake_labels = np.repeat([0, 1, 2], n // 3)
-    g_null = check_single_cluster(
-        X_null, coords_null, labels=fake_labels, k=16, n_permutations=19, seed=11
-    )
-    assert g_null["is_single_cluster"] is True
-    assert g_null["has_structure"] is False
-    assert np.all(g_null["labels"] == 0)
-
-    X_str, coords_str = _synthetic_spatial(n=240, g=60, seed=7)
-    cand_labels = np.repeat([0, 1], 120)
-    g_str = check_single_cluster(
-        X_str, coords_str, labels=cand_labels, k=16, n_permutations=19, seed=11
-    )
-    assert g_str["is_single_cluster"] is False
-    assert g_str["has_structure"] is True
-    assert np.array_equal(g_str["labels"], cand_labels)
-
-    # Verify sparse input matches dense input exactly
-    g_str_sp = check_single_cluster(
-        sparse.csr_matrix(X_str),
-        coords_str,
-        labels=cand_labels,
-        k=16,
-        n_permutations=19,
-        seed=11,
-    )
-    assert np.isclose(g_str["mean_coherence"], g_str_sp["mean_coherence"], atol=1e-12)
-    assert np.isclose(g_str["max_coherence"], g_str_sp["max_coherence"], atol=1e-12)
+@pytest.mark.parametrize("rank_deficient", [False, True])
+def test_fit_subspace_delta_matches_qr(rank_deficient):
+    x = np.random.default_rng(1).normal(size=(180, 60))
+    if rank_deficient:
+        x[:, 1:] = x[:, :1]
+    bases = []
+    for rounds in (2, 3):
+        fit = realm(
+            x,
+            d=8,
+            cores=1,
+            max_iters=rounds,
+            inexact_cg=False,
+            dual_readout="none",
+            mixed_precision_pcg=False,
+        )
+        assert not fit.trajectory[-1]["rollback"]
+        z = fit.core_embedding
+        bases.append(np.linalg.qr(z - z.mean(axis=0))[0])
+    overlap = bases[0].T @ bases[1]
+    delta = np.sqrt(max(0.0, 1 - np.sum(overlap**2) / 8))
+    assert delta > 0
+    assert fit.trajectory[-1]["subspace_delta"] == pytest.approx(delta, abs=1e-12)
 
 
 def test_sparse_implicit_csr_and_inexact_cg_parity():

@@ -1,287 +1,4 @@
 // ===== REALM C++17 Kernels =====
-// 1. realm_block_pcg_csr_f32: Mixed-precision PCG (int32 indices + float32 SpMV, float64 dot products)
-// 2. realm_fast_louvain_csr: Zero-copy level-0 multi-level deterministic weighted Louvain
-// 3. realm_macro_stats_csr_v3: Row-parallel OpenMP macro mean + covariance
-// 4. realm_nndescent_knn_v3: RP-tree seeded NN-Descent with hoisted stamp
-
-int realm_block_pcg_csr_f32(
-    int64_t n,
-    int64_t d,
-    const int64_t* indptr,
-    const int32_t* indices32,
-    const double* data_f64,
-    double gamma,
-    double lam,
-    const double* B_f64,
-    double* X_f64,
-    double tol,
-    int32_t maxiter,
-    double* out_max_rel_res,
-    int32_t* out_total_iters
-) {
-    if (d <= 0 || n <= 0) return -1;
-    const int64_t nnz = indptr[n];
-    std::vector<float> inv_sqrt_deg(static_cast<size_t>(n), 0.0f);
-#pragma omp parallel for schedule(static) if(n >= 2000)
-    for (int64_t i = 0; i < n; ++i) {
-        double s = 0.0;
-        for (int64_t k = indptr[i]; k < indptr[i + 1]; ++k) s += data_f64[k];
-        inv_sqrt_deg[static_cast<size_t>(i)] = (s > 1e-12) ? static_cast<float>(1.0 / std::sqrt(s)) : 0.0f;
-    }
-
-    std::vector<float> w_norm(static_cast<size_t>(nnz), 0.0f);
-    const float lam_f = static_cast<float>(lam);
-#pragma omp parallel for schedule(static) if(n >= 2000)
-    for (int64_t i = 0; i < n; ++i) {
-        const float si = lam_f * inv_sqrt_deg[static_cast<size_t>(i)];
-        for (int64_t k = indptr[i]; k < indptr[i + 1]; ++k) {
-            w_norm[static_cast<size_t>(k)] = si * static_cast<float>(data_f64[k]) * inv_sqrt_deg[static_cast<size_t>(indices32[k])];
-        }
-    }
-
-    const float dc = static_cast<float>(1.0 + gamma + lam);
-    const float inv_diag = 1.0f / std::max(dc, 1e-8f);
-    const size_t nd = static_cast<size_t>(n) * static_cast<size_t>(d);
-
-    std::vector<float> Xf(nd), Rf(nd), Pf(nd), Qf(nd);
-#pragma omp parallel for schedule(static) if(n >= 2000)
-    for (size_t idx = 0; idx < nd; ++idx) Xf[idx] = static_cast<float>(X_f64[idx]);
-
-    // Initial Q = H X
-    if (d == 20) {
-#pragma omp parallel for schedule(static) if(n >= 2000)
-        for (int64_t i = 0; i < n; ++i) {
-            float acc[20] = {0};
-            const int64_t rs = indptr[i], re = indptr[i + 1];
-            for (int64_t k = rs; k < re; ++k) {
-                const float w = w_norm[static_cast<size_t>(k)];
-                const float* xj = Xf.data() + static_cast<size_t>(indices32[k]) * 20;
-                for (int c = 0; c < 20; ++c) acc[c] += w * xj[c];
-            }
-            const float* xi = Xf.data() + static_cast<size_t>(i) * 20;
-            float* qi = Qf.data() + static_cast<size_t>(i) * 20;
-            for (int c = 0; c < 20; ++c) qi[c] = dc * xi[c] - acc[c];
-        }
-    } else {
-#pragma omp parallel for schedule(static) if(n >= 2000)
-        for (int64_t i = 0; i < n; ++i) {
-            float* qi = Qf.data() + static_cast<size_t>(i) * static_cast<size_t>(d);
-            const float* xi = Xf.data() + static_cast<size_t>(i) * static_cast<size_t>(d);
-            for (int64_t c = 0; c < d; ++c) qi[c] = dc * xi[c];
-            for (int64_t k = indptr[i]; k < indptr[i + 1]; ++k) {
-                const float w = w_norm[static_cast<size_t>(k)];
-                const float* xj = Xf.data() + static_cast<size_t>(indices32[k]) * static_cast<size_t>(d);
-                for (int64_t c = 0; c < d; ++c) qi[c] -= w * xj[c];
-            }
-        }
-    }
-
-    const int n_threads = (n >= 2000) ? realm_get_max_threads() : 1;
-    std::vector<double> tl_b(static_cast<size_t>(n_threads) * static_cast<size_t>(d), 0.0);
-    std::vector<double> tl_r(static_cast<size_t>(n_threads) * static_cast<size_t>(d), 0.0);
-    std::vector<double> tl_rz(static_cast<size_t>(n_threads) * static_cast<size_t>(d), 0.0);
-
-#pragma omp parallel if(n >= 2000)
-    {
-        const int tid =
-#ifdef _OPENMP
-            omp_get_thread_num();
-#else
-            0;
-#endif
-        double* lb = tl_b.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
-        double* lr = tl_r.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
-        double* lrz = tl_rz.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
-#pragma omp for schedule(static)
-        for (int64_t i = 0; i < n; ++i) {
-            const size_t base = static_cast<size_t>(i) * static_cast<size_t>(d);
-            for (int64_t c = 0; c < d; ++c) {
-                const double bv = B_f64[base + static_cast<size_t>(c)];
-                const float rv = static_cast<float>(bv) - Qf[base + static_cast<size_t>(c)];
-                const float zv = inv_diag * rv;
-                Rf[base + static_cast<size_t>(c)] = rv;
-                Pf[base + static_cast<size_t>(c)] = zv;
-                lb[c] += bv * bv;
-                lr[c] += static_cast<double>(rv) * static_cast<double>(rv);
-                lrz[c] += static_cast<double>(rv) * static_cast<double>(zv);
-            }
-        }
-    }
-
-    std::vector<uint8_t> active(static_cast<size_t>(d), 1);
-    std::vector<double> b_norm2(static_cast<size_t>(d), 0.0);
-    std::vector<double> tol2(static_cast<size_t>(d), 0.0);
-    std::vector<double> rz_old(static_cast<size_t>(d), 0.0);
-    std::vector<int32_t> col_iters(static_cast<size_t>(d), 0);
-    int64_t active_count = 0;
-    for (int64_t c = 0; c < d; ++c) {
-        double bn = 0.0, rn = 0.0, rzv = 0.0;
-        for (int t = 0; t < n_threads; ++t) {
-            const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(d) + static_cast<size_t>(c);
-            bn += tl_b[idx]; rn += tl_r[idx]; rzv += tl_rz[idx];
-        }
-        b_norm2[static_cast<size_t>(c)] = bn;
-        const double denom = std::sqrt(bn) + 1e-12;
-        tol2[static_cast<size_t>(c)] = (tol * denom) * (tol * denom);
-        rz_old[static_cast<size_t>(c)] = rzv;
-        if (rn <= tol2[static_cast<size_t>(c)]) active[static_cast<size_t>(c)] = 0;
-        else active_count += 1;
-    }
-
-    std::vector<double> tl_pq(static_cast<size_t>(n_threads) * static_cast<size_t>(d), 0.0);
-    std::vector<float> alpha_f(static_cast<size_t>(d), 0.0f);
-    std::vector<float> beta_f(static_cast<size_t>(d), 0.0f);
-
-    for (int32_t it = 0; it < maxiter && active_count > 0; ++it) {
-        std::fill(tl_pq.begin(), tl_pq.end(), 0.0);
-        if (d == 20) {
-#pragma omp parallel if(n >= 2000)
-            {
-                const int tid =
-#ifdef _OPENMP
-                    omp_get_thread_num();
-#else
-                    0;
-#endif
-                double* lpq = tl_pq.data() + static_cast<size_t>(tid) * 20;
-                float acc[20];
-#pragma omp for schedule(static)
-                for (int64_t i = 0; i < n; ++i) {
-                    const int64_t rs = indptr[i], re = indptr[i + 1];
-                    const float* pi = Pf.data() + static_cast<size_t>(i) * 20;
-                    float* qi = Qf.data() + static_cast<size_t>(i) * 20;
-                    for (int c = 0; c < 20; ++c) acc[c] = 0.0f;
-                    for (int64_t k = rs; k < re; ++k) {
-                        const float w = w_norm[static_cast<size_t>(k)];
-                        const float* pj = Pf.data() + static_cast<size_t>(indices32[k]) * 20;
-                        for (int c = 0; c < 20; ++c) acc[c] += w * pj[c];
-                    }
-                    for (int c = 0; c < 20; ++c) {
-                        const float qv = dc * pi[c] - acc[c];
-                        qi[c] = qv;
-                        lpq[c] += static_cast<double>(pi[c]) * static_cast<double>(qv);
-                    }
-                }
-            }
-        } else {
-#pragma omp parallel if(n >= 2000)
-            {
-                const int tid =
-#ifdef _OPENMP
-                    omp_get_thread_num();
-#else
-                    0;
-#endif
-                double* lpq = tl_pq.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
-                std::vector<float> acc(static_cast<size_t>(d), 0.0f);
-#pragma omp for schedule(static)
-                for (int64_t i = 0; i < n; ++i) {
-                    const float* pi = Pf.data() + static_cast<size_t>(i) * static_cast<size_t>(d);
-                    float* qi = Qf.data() + static_cast<size_t>(i) * static_cast<size_t>(d);
-                    std::fill(acc.begin(), acc.end(), 0.0f);
-                    for (int64_t k = indptr[i]; k < indptr[i + 1]; ++k) {
-                        const float w = w_norm[static_cast<size_t>(k)];
-                        const float* pj = Pf.data() + static_cast<size_t>(indices32[k]) * static_cast<size_t>(d);
-                        for (int64_t c = 0; c < d; ++c) acc[static_cast<size_t>(c)] += w * pj[c];
-                    }
-                    for (int64_t c = 0; c < d; ++c) {
-                        const float qv = dc * pi[c] - acc[static_cast<size_t>(c)];
-                        qi[c] = qv;
-                        lpq[c] += static_cast<double>(pi[c]) * static_cast<double>(qv);
-                    }
-                }
-            }
-        }
-
-        for (int64_t c = 0; c < d; ++c) {
-            if (!active[static_cast<size_t>(c)]) { alpha_f[static_cast<size_t>(c)] = 0.0f; continue; }
-            double pq = 0.0;
-            for (int t = 0; t < n_threads; ++t) pq += tl_pq[static_cast<size_t>(t) * static_cast<size_t>(d) + static_cast<size_t>(c)];
-            if (pq <= 1e-20 || !std::isfinite(pq)) {
-                active[static_cast<size_t>(c)] = 0;
-                alpha_f[static_cast<size_t>(c)] = 0.0f;
-            } else {
-                alpha_f[static_cast<size_t>(c)] = static_cast<float>(rz_old[static_cast<size_t>(c)] / pq);
-                col_iters[static_cast<size_t>(c)] += 1;
-            }
-        }
-
-        std::fill(tl_r.begin(), tl_r.end(), 0.0);
-        std::fill(tl_rz.begin(), tl_rz.end(), 0.0);
-#pragma omp parallel if(n >= 2000)
-        {
-            const int tid =
-#ifdef _OPENMP
-                omp_get_thread_num();
-#else
-                0;
-#endif
-            double* lr = tl_r.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
-            double* lrz = tl_rz.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
-#pragma omp for schedule(static)
-            for (int64_t i = 0; i < n; ++i) {
-                const size_t base = static_cast<size_t>(i) * static_cast<size_t>(d);
-                for (int64_t c = 0; c < d; ++c) {
-                    const float al = alpha_f[static_cast<size_t>(c)];
-                    if (al == 0.0f) continue;
-                    const size_t idx = base + static_cast<size_t>(c);
-                    Xf[idx] += al * Pf[idx];
-                    const float rv = Rf[idx] - al * Qf[idx];
-                    Rf[idx] = rv;
-                    const double rvd = static_cast<double>(rv);
-                    lr[c] += rvd * rvd;
-                    lrz[c] += rvd * static_cast<double>(inv_diag * rv);
-                }
-            }
-        }
-
-        active_count = 0;
-        for (int64_t c = 0; c < d; ++c) {
-            if (!active[static_cast<size_t>(c)]) { beta_f[static_cast<size_t>(c)] = 0.0f; continue; }
-            double rn = 0.0, rz_new = 0.0;
-            for (int t = 0; t < n_threads; ++t) {
-                const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(d) + static_cast<size_t>(c);
-                rn += tl_r[idx]; rz_new += tl_rz[idx];
-            }
-            if (rn <= tol2[static_cast<size_t>(c)] || rz_old[static_cast<size_t>(c)] <= 1e-24) {
-                active[static_cast<size_t>(c)] = 0;
-                beta_f[static_cast<size_t>(c)] = 0.0f;
-            } else {
-                beta_f[static_cast<size_t>(c)] = static_cast<float>(rz_new / rz_old[static_cast<size_t>(c)]);
-                rz_old[static_cast<size_t>(c)] = rz_new;
-                active_count += 1;
-            }
-        }
-
-        if (active_count > 0) {
-#pragma omp parallel for schedule(static) if(n >= 2000)
-            for (int64_t i = 0; i < n; ++i) {
-                const size_t base = static_cast<size_t>(i) * static_cast<size_t>(d);
-                for (int64_t c = 0; c < d; ++c) {
-                    if (!active[static_cast<size_t>(c)]) continue;
-                    const size_t idx = base + static_cast<size_t>(c);
-                    Pf[idx] = inv_diag * Rf[idx] + beta_f[static_cast<size_t>(c)] * Pf[idx];
-                }
-            }
-        }
-    }
-
-#pragma omp parallel for schedule(static) if(n >= 2000)
-    for (size_t idx = 0; idx < nd; ++idx) X_f64[idx] = static_cast<double>(Xf[idx]);
-
-    int32_t tot_it = 0;
-    double max_rel = 0.0;
-    for (int64_t c = 0; c < d; ++c) {
-        tot_it += col_iters[static_cast<size_t>(c)];
-        double rn = 0.0;
-        for (int t = 0; t < n_threads; ++t) rn += tl_r[static_cast<size_t>(t) * static_cast<size_t>(d) + static_cast<size_t>(c)];
-        double rel = std::sqrt(rn) / (std::sqrt(b_norm2[static_cast<size_t>(c)]) + 1e-12);
-        if (rel > max_rel) max_rel = rel;
-    }
-    if (out_max_rel_res) *out_max_rel_res = max_rel;
-    if (out_total_iters) *out_total_iters = tot_it;
-    return (active_count == 0) ? 0 : 1;
-}
 
 int32_t realm_fast_louvain_csr(
     int64_t n,
@@ -465,29 +182,21 @@ void realm_macro_stats_csr_v3(
     const double* Z, const double* P_macro,
     double* M_out, double* cov_out, double* n_eff_out, int32_t* n_active_out
 ) {
-    const int n_threads = (n >= 2000) ? realm_get_max_threads() : 1;
+    const int blocks = reduction_blocks(n >= 2000, static_cast<size_t>(k_macro) * d * d);
     const size_t kd = static_cast<size_t>(k_macro) * static_cast<size_t>(d);
     const size_t kdd = kd * static_cast<size_t>(d);
 
-    std::vector<double> tl_wsum(static_cast<size_t>(n_threads) * static_cast<size_t>(k_macro), 0.0);
-    std::vector<double> tl_w2sum(static_cast<size_t>(n_threads) * static_cast<size_t>(k_macro), 0.0);
-    std::vector<int32_t> tl_act(static_cast<size_t>(n_threads) * static_cast<size_t>(k_macro), 0);
-    std::vector<double> tl_mu(static_cast<size_t>(n_threads) * kd, 0.0);
+    std::vector<double> tl_wsum(static_cast<size_t>(blocks) * static_cast<size_t>(k_macro), 0.0);
+    std::vector<double> tl_w2sum(static_cast<size_t>(blocks) * static_cast<size_t>(k_macro), 0.0);
+    std::vector<int32_t> tl_act(static_cast<size_t>(blocks) * static_cast<size_t>(k_macro), 0);
+    std::vector<double> tl_mu(static_cast<size_t>(blocks) * kd, 0.0);
 
-#pragma omp parallel if(n >= 2000)
-    {
-        const int tid =
-#ifdef _OPENMP
-            omp_get_thread_num();
-#else
-            0;
-#endif
-        double* lw = tl_wsum.data() + static_cast<size_t>(tid) * static_cast<size_t>(k_macro);
-        double* lw2 = tl_w2sum.data() + static_cast<size_t>(tid) * static_cast<size_t>(k_macro);
-        int32_t* la = tl_act.data() + static_cast<size_t>(tid) * static_cast<size_t>(k_macro);
-        double* lmu = tl_mu.data() + static_cast<size_t>(tid) * kd;
-#pragma omp for schedule(static)
-        for (int64_t i = 0; i < n; ++i) {
+    for_blocks(n, blocks, [&](int block, int64_t first, int64_t last) {
+        double* lw = tl_wsum.data() + static_cast<size_t>(block) * static_cast<size_t>(k_macro);
+        double* lw2 = tl_w2sum.data() + static_cast<size_t>(block) * static_cast<size_t>(k_macro);
+        int32_t* la = tl_act.data() + static_cast<size_t>(block) * static_cast<size_t>(k_macro);
+        double* lmu = tl_mu.data() + static_cast<size_t>(block) * kd;
+        for (int64_t i = first; i < last; ++i) {
             const double* zi = Z + i * d;
             const double* pi = P_macro + i * k_macro;
             for (int64_t c = 0; c < k_macro; ++c) {
@@ -499,13 +208,13 @@ void realm_macro_stats_csr_v3(
                 for (int64_t j = 0; j < d; ++j) mc[j] += w * zi[j];
             }
         }
-    }
+    });
     for (int64_t c = 0; c < k_macro; ++c) {
         double ws = 0.0, w2s = 0.0;
         int32_t act = 0;
         double* mc = M_out + c * d;
         std::fill(mc, mc + d, 0.0);
-        for (int t = 0; t < n_threads; ++t) {
+        for (int t = 0; t < blocks; ++t) {
             ws += tl_wsum[static_cast<size_t>(t) * static_cast<size_t>(k_macro) + static_cast<size_t>(c)];
             w2s += tl_w2sum[static_cast<size_t>(t) * static_cast<size_t>(k_macro) + static_cast<size_t>(c)];
             act += tl_act[static_cast<size_t>(t) * static_cast<size_t>(k_macro) + static_cast<size_t>(c)];
@@ -518,22 +227,14 @@ void realm_macro_stats_csr_v3(
         n_active_out[c] = act;
     }
 
-    std::vector<double> tl_cov(static_cast<size_t>(n_threads) * kdd, 0.0);
-#pragma omp parallel if(n >= 2000)
-    {
-        const int tid =
-#ifdef _OPENMP
-            omp_get_thread_num();
-#else
-            0;
-#endif
-        double* lcov = tl_cov.data() + static_cast<size_t>(tid) * kdd;
+    std::vector<double> tl_cov(static_cast<size_t>(blocks) * kdd, 0.0);
+    for_blocks(n, blocks, [&](int block, int64_t first, int64_t last) {
+        double* lcov = tl_cov.data() + static_cast<size_t>(block) * kdd;
         double diff_buf[64];
         std::vector<double> diff_vec;
         double* diff = diff_buf;
         if (d > 64) { diff_vec.resize(static_cast<size_t>(d)); diff = diff_vec.data(); }
-#pragma omp for schedule(static)
-        for (int64_t i = 0; i < n; ++i) {
+        for (int64_t i = first; i < last; ++i) {
             const double* zi = Z + i * d;
             const double* pi = P_macro + i * k_macro;
             for (int64_t c = 0; c < k_macro; ++c) {
@@ -549,9 +250,9 @@ void realm_macro_stats_csr_v3(
                 }
             }
         }
-    }
+    });
     std::fill(cov_out, cov_out + kdd, 0.0);
-    for (int t = 0; t < n_threads; ++t) {
+    for (int t = 0; t < blocks; ++t) {
         const double* lcov = tl_cov.data() + static_cast<size_t>(t) * kdd;
         for (size_t idx = 0; idx < kdd; ++idx) cov_out[idx] += lcov[idx];
     }
@@ -795,7 +496,6 @@ void realm_nndescent_knn_v3(
     }
 }
 
-// 5. Direct C++ OpenMP Symmetric Gaussian-Kernel CSR Builder (eliminates 4x Python SciPy copies!)
 // Input: n x k_eff neighbor indices (int64) and distances (float64), local_bandwidth=true
 // Output: counts per row (first pass) then sorted symmetric doubly-normalized CSR (second pass)
 int64_t realm_knn_sym_csr_count(
@@ -830,14 +530,15 @@ int64_t realm_knn_sym_csr_build(
     const int64_t* raw_indptr,
     int64_t* out_indptr,
     int64_t* out_indices,
-    double* out_data
+    double* out_data,
+    bool local_bandwidth = true
 ) {
     const int32_t k_loc = std::max(0, std::min(k_eff - 1, k_eff / 2));
     std::vector<double> sigma(static_cast<size_t>(n), g_med);
 #pragma omp parallel for schedule(static) if(n >= 2000)
     for (int64_t i = 0; i < n; ++i) {
         const double dv = dist_nbr[i * k_eff + k_loc];
-        sigma[static_cast<size_t>(i)] = (dv > 1e-8) ? dv : g_med;
+        sigma[static_cast<size_t>(i)] = (local_bandwidth && dv > 1e-8) ? dv : g_med;
     }
 
     const int64_t raw_nnz = raw_indptr[n];
@@ -941,13 +642,6 @@ void realm_row_norm_spmv_f64(
 }
 
 // ===== Adaptive Subspace, Spatial Gate and Workspace PCG Kernels =====
-// 6. realm_macro_eb_eval_d2: OpenMP variational Empirical-Bayes ridge-subspace residuals
-// 7. realm_macro_eb_target_and_energy: OpenMP EB ridge-subspace target R and residual sum
-// 8. realm_fuse_union_per_cell: OpenMP symmetric per-cell spatial trust fusion A(w)
-// 9. realm_per_cell_spatial_gate: OpenMP closed-form constrained Bernoulli-KL spatial gate
-// 10. realm_row_dirichlet_energy: OpenMP row-average Dirichlet energy per node
-// 11. realm_gemm_f32_xw / realm_gemm_f32_xtz: OpenMP multithreaded dense f32*f64 products
-// 12. realm_block_pcg_csr_f32_ws: Zero-allocation workspace mixed-precision PCG
 
 void realm_macro_eb_eval_d2(
     int64_t n,
@@ -1027,9 +721,8 @@ double realm_macro_eb_target_and_energy(
     const double* P_macro,
     double* R_out
 ) {
-    double total_res = 0.0;
-#pragma omp parallel reduction(+ : total_res) if(n >= 1024)
-    {
+    const double total_res = block_sum(n, reduction_blocks(n >= 1024), [&](int, int64_t first, int64_t last) {
+        double partial = 0.0;
         double diff_buf[64];
         double r_buf[64];
         std::vector<double> diff_vec, r_vec;
@@ -1041,8 +734,7 @@ double realm_macro_eb_target_and_energy(
             diff = diff_vec.data();
             rloc = r_vec.data();
         }
-#pragma omp for schedule(static)
-        for (int64_t i = 0; i < n; ++i) {
+        for (int64_t i = first; i < last; ++i) {
             const double* zi = Z + i * d;
             const double* pi = P_macro + i * k_macro;
             if (R_out) {
@@ -1086,9 +778,10 @@ double realm_macro_eb_target_and_energy(
                 double* ri = R_out + i * d;
                 for (int64_t j = 0; j < d; ++j) ri[j] = rloc[j];
             }
-            total_res += res_i;
+            partial += res_i;
         }
-    }
+        return partial;
+    });
     return total_res;
 }
 
@@ -1253,34 +946,23 @@ void realm_gemm_f32_xw(
     }
 }
 
-void realm_gemm_f32_xtz(
-    int64_t n,
-    int64_t g,
-    int64_t d,
-    const float* X,
-    const double* Z,
-    double* out
-) {
+extern "C++" {
+template <class Row>
+static void transpose_product(int64_t n, int64_t g, int64_t d, const Row &row,
+                              const double *Z, double *out) {
     // Accumulate out (g x d) = X^T (g x n) @ Z (n x d) using OpenMP parallel reduction over rows
-    const int n_threads = (n * g >= 100000) ? realm_get_max_threads() : 1;
+    const int blocks = reduction_blocks(n * g >= 100000, static_cast<size_t>(g) * d);
     const size_t gd = static_cast<size_t>(g) * static_cast<size_t>(d);
-    std::vector<double> tl(static_cast<size_t>(n_threads) * gd, 0.0);
-#pragma omp parallel if(n * g >= 100000)
-    {
-        const int tid =
-#ifdef _OPENMP
-            omp_get_thread_num();
-#else
-            0;
-#endif
-        double* loc = tl.data() + static_cast<size_t>(tid) * gd;
+    std::vector<double> tl(static_cast<size_t>(blocks) * gd, 0.0);
+    for_blocks(n, blocks, [&](int block, int64_t first, int64_t last) {
+        double* loc = tl.data() + static_cast<size_t>(block) * gd;
+        std::vector<float> scratch;
         float z_row[64];
         std::vector<float> z_vec;
         float* zp = z_row;
         if (d > 64) { z_vec.resize(static_cast<size_t>(d)); zp = z_vec.data(); }
-#pragma omp for schedule(static)
-        for (int64_t i = 0; i < n; ++i) {
-            const float* xi = X + static_cast<size_t>(i) * static_cast<size_t>(g);
+        for (int64_t i = first; i < last; ++i) {
+            const float* xi = row(i, scratch);
             const double* zi = Z + static_cast<size_t>(i) * static_cast<size_t>(d);
             for (int64_t c = 0; c < d; ++c) zp[c] = static_cast<float>(zi[c]);
             for (int64_t j = 0; j < g; ++j) {
@@ -1292,12 +974,20 @@ void realm_gemm_f32_xtz(
                 }
             }
         }
-    }
+    });
     std::fill(out, out + gd, 0.0);
-    for (int t = 0; t < n_threads; ++t) {
+    for (int t = 0; t < blocks; ++t) {
         const double* loc = tl.data() + static_cast<size_t>(t) * gd;
         for (size_t idx = 0; idx < gd; ++idx) out[idx] += loc[idx];
     }
+}
+}
+
+void realm_gemm_f32_xtz(int64_t n, int64_t g, int64_t d, const float *X,
+                        const double *Z, double *out) {
+    transpose_product(n, g, d, [=](int64_t i, std::vector<float> &) {
+        return X + static_cast<size_t>(i) * g;
+    }, Z, out);
 }
 
 int realm_block_pcg_csr_f32_ws(
@@ -1373,24 +1063,16 @@ int realm_block_pcg_csr_f32_ws(
         }
     }
 
-    const int n_threads = (n >= 2000) ? realm_get_max_threads() : 1;
-    std::vector<double> tl_b(static_cast<size_t>(n_threads) * static_cast<size_t>(d), 0.0);
-    std::vector<double> tl_r(static_cast<size_t>(n_threads) * static_cast<size_t>(d), 0.0);
-    std::vector<double> tl_rz(static_cast<size_t>(n_threads) * static_cast<size_t>(d), 0.0);
+    const int blocks = reduction_blocks(n >= 2000);
+    std::vector<double> tl_b(static_cast<size_t>(blocks) * static_cast<size_t>(d), 0.0);
+    std::vector<double> tl_r(static_cast<size_t>(blocks) * static_cast<size_t>(d), 0.0);
+    std::vector<double> tl_rz(static_cast<size_t>(blocks) * static_cast<size_t>(d), 0.0);
 
-#pragma omp parallel if(n >= 2000)
-    {
-        const int tid =
-#ifdef _OPENMP
-            omp_get_thread_num();
-#else
-            0;
-#endif
-        double* lb = tl_b.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
-        double* lr = tl_r.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
-        double* lrz = tl_rz.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
-#pragma omp for schedule(static)
-        for (int64_t i = 0; i < n; ++i) {
+    for_blocks(n, blocks, [&](int block, int64_t first, int64_t last) {
+        double* lb = tl_b.data() + static_cast<size_t>(block) * static_cast<size_t>(d);
+        double* lr = tl_r.data() + static_cast<size_t>(block) * static_cast<size_t>(d);
+        double* lrz = tl_rz.data() + static_cast<size_t>(block) * static_cast<size_t>(d);
+        for (int64_t i = first; i < last; ++i) {
             const size_t base = static_cast<size_t>(i) * static_cast<size_t>(d);
             for (int64_t c = 0; c < d; ++c) {
                 const double bv = B_f64[base + static_cast<size_t>(c)];
@@ -1403,7 +1085,7 @@ int realm_block_pcg_csr_f32_ws(
                 lrz[c] += static_cast<double>(rv) * static_cast<double>(zv);
             }
         }
-    }
+    });
 
     std::vector<uint8_t> active(static_cast<size_t>(d), 1);
     std::vector<double> b_norm2(static_cast<size_t>(d), 0.0);
@@ -1413,7 +1095,7 @@ int realm_block_pcg_csr_f32_ws(
     int64_t active_count = 0;
     for (int64_t c = 0; c < d; ++c) {
         double bn = 0.0, rn = 0.0, rzv = 0.0;
-        for (int t = 0; t < n_threads; ++t) {
+        for (int t = 0; t < blocks; ++t) {
             const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(d) + static_cast<size_t>(c);
             bn += tl_b[idx]; rn += tl_r[idx]; rzv += tl_rz[idx];
         }
@@ -1425,25 +1107,17 @@ int realm_block_pcg_csr_f32_ws(
         else active_count += 1;
     }
 
-    std::vector<double> tl_pq(static_cast<size_t>(n_threads) * static_cast<size_t>(d), 0.0);
+    std::vector<double> tl_pq(static_cast<size_t>(blocks) * static_cast<size_t>(d), 0.0);
     std::vector<float> alpha_f(static_cast<size_t>(d), 0.0f);
     std::vector<float> beta_f(static_cast<size_t>(d), 0.0f);
 
     for (int32_t it = 0; it < maxiter && active_count > 0; ++it) {
         std::fill(tl_pq.begin(), tl_pq.end(), 0.0);
         if (d == 20) {
-#pragma omp parallel if(n >= 2000)
-            {
-                const int tid =
-#ifdef _OPENMP
-                    omp_get_thread_num();
-#else
-                    0;
-#endif
-                double* lpq = tl_pq.data() + static_cast<size_t>(tid) * 20;
+            for_blocks(n, blocks, [&](int block, int64_t first, int64_t last) {
+                double* lpq = tl_pq.data() + static_cast<size_t>(block) * 20;
                 float acc[20];
-#pragma omp for schedule(static)
-                for (int64_t i = 0; i < n; ++i) {
+                for (int64_t i = first; i < last; ++i) {
                     const int64_t rs = indptr[i], re = indptr[i + 1];
                     const float* pi = ws_Pf + static_cast<size_t>(i) * 20;
                     float* qi = ws_Qf + static_cast<size_t>(i) * 20;
@@ -1459,20 +1133,12 @@ int realm_block_pcg_csr_f32_ws(
                         lpq[c] += static_cast<double>(pi[c]) * static_cast<double>(qv);
                     }
                 }
-            }
+            });
         } else {
-#pragma omp parallel if(n >= 2000)
-            {
-                const int tid =
-#ifdef _OPENMP
-                    omp_get_thread_num();
-#else
-                    0;
-#endif
-                double* lpq = tl_pq.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
+            for_blocks(n, blocks, [&](int block, int64_t first, int64_t last) {
+                double* lpq = tl_pq.data() + static_cast<size_t>(block) * static_cast<size_t>(d);
                 std::vector<float> acc(static_cast<size_t>(d), 0.0f);
-#pragma omp for schedule(static)
-                for (int64_t i = 0; i < n; ++i) {
+                for (int64_t i = first; i < last; ++i) {
                     const float* pi = ws_Pf + static_cast<size_t>(i) * static_cast<size_t>(d);
                     float* qi = ws_Qf + static_cast<size_t>(i) * static_cast<size_t>(d);
                     std::fill(acc.begin(), acc.end(), 0.0f);
@@ -1487,13 +1153,13 @@ int realm_block_pcg_csr_f32_ws(
                         lpq[c] += static_cast<double>(pi[c]) * static_cast<double>(qv);
                     }
                 }
-            }
+            });
         }
 
         for (int64_t c = 0; c < d; ++c) {
             if (!active[static_cast<size_t>(c)]) { alpha_f[static_cast<size_t>(c)] = 0.0f; continue; }
             double pq = 0.0;
-            for (int t = 0; t < n_threads; ++t) pq += tl_pq[static_cast<size_t>(t) * static_cast<size_t>(d) + static_cast<size_t>(c)];
+            for (int t = 0; t < blocks; ++t) pq += tl_pq[static_cast<size_t>(t) * static_cast<size_t>(d) + static_cast<size_t>(c)];
             if (pq <= 1e-20 || !std::isfinite(pq)) {
                 active[static_cast<size_t>(c)] = 0;
                 alpha_f[static_cast<size_t>(c)] = 0.0f;
@@ -1505,18 +1171,10 @@ int realm_block_pcg_csr_f32_ws(
 
         std::fill(tl_r.begin(), tl_r.end(), 0.0);
         std::fill(tl_rz.begin(), tl_rz.end(), 0.0);
-#pragma omp parallel if(n >= 2000)
-        {
-            const int tid =
-#ifdef _OPENMP
-                omp_get_thread_num();
-#else
-                0;
-#endif
-            double* lr = tl_r.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
-            double* lrz = tl_rz.data() + static_cast<size_t>(tid) * static_cast<size_t>(d);
-#pragma omp for schedule(static)
-            for (int64_t i = 0; i < n; ++i) {
+        for_blocks(n, blocks, [&](int block, int64_t first, int64_t last) {
+            double* lr = tl_r.data() + static_cast<size_t>(block) * static_cast<size_t>(d);
+            double* lrz = tl_rz.data() + static_cast<size_t>(block) * static_cast<size_t>(d);
+            for (int64_t i = first; i < last; ++i) {
                 const size_t base = static_cast<size_t>(i) * static_cast<size_t>(d);
                 for (int64_t c = 0; c < d; ++c) {
                     const float al = alpha_f[static_cast<size_t>(c)];
@@ -1530,13 +1188,13 @@ int realm_block_pcg_csr_f32_ws(
                     lrz[c] += rvd * static_cast<double>(inv_diag * rv);
                 }
             }
-        }
+        });
 
         active_count = 0;
         for (int64_t c = 0; c < d; ++c) {
             if (!active[static_cast<size_t>(c)]) { beta_f[static_cast<size_t>(c)] = 0.0f; continue; }
             double rn = 0.0, rz_new = 0.0;
-            for (int t = 0; t < n_threads; ++t) {
+            for (int t = 0; t < blocks; ++t) {
                 const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(d) + static_cast<size_t>(c);
                 rn += tl_r[idx]; rz_new += tl_rz[idx];
             }
@@ -1571,7 +1229,7 @@ int realm_block_pcg_csr_f32_ws(
     for (int64_t c = 0; c < d; ++c) {
         tot_it += col_iters[static_cast<size_t>(c)];
         double rn = 0.0;
-        for (int t = 0; t < n_threads; ++t) rn += tl_r[static_cast<size_t>(t) * static_cast<size_t>(d) + static_cast<size_t>(c)];
+        for (int t = 0; t < blocks; ++t) rn += tl_r[static_cast<size_t>(t) * static_cast<size_t>(d) + static_cast<size_t>(c)];
         double rel = std::sqrt(rn) / (std::sqrt(b_norm2[static_cast<size_t>(c)]) + 1e-12);
         if (rel > max_rel) max_rel = rel;
     }

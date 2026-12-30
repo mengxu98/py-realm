@@ -18,13 +18,18 @@ pip install git+https://github.com/mengxu98/py-realm.git
 
 ## **Quick Start**
 
+Use a dense or sparse cell-by-gene expression matrix. Match the optional coordinates to its row order.
+
 ```python
+import numpy as np
 from realm import realm
 
-# AnnData (spatial or scRNA-seq)
-res = realm(adata, spatial_key="spatial", use_hvg=True, key_added="X_realm")
-
-# Expression matrix (cells x genes) with or without spatial coordinates
-res = realm(X, coords=coords, d=20)
-res = realm(X, coords=None, d=20)
+i = np.arange(257)
+a, b = i[:, None], np.arange(1, 49)
+X = ((a * 31 + b * 19 + a * b) % 149) / 128 + 4 * ((a // 86) == (b % 3))
+xy = np.column_stack((i % 17, i // 17))
+fit = realm(X, coords=xy)
+print(fit.embedding.shape)
 ```
+
+For non-spatial matrix input, call `realm(X)`. For AnnData, `realm(adata)` also saves the embedding in `adata.obsm["X_realm"]`.

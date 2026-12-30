@@ -3,11 +3,10 @@ __pycache__/
 *.egg-info/
 build/
 dist/
-realm/librealm_core.so
-realm/librealm_core.dylib
 .pytest_cache/
-.DS_Store
-.claude
-.codex
-.codegraph
+realm/librealm_fit.so
+realm/librealm_fit.dylib
 .env
+.env.*
+.venv/
+.ruff_cache/
